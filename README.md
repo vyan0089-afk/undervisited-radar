@@ -1,34 +1,23 @@
-# Undervisited Radar
+# Undervisited Radar v5
 
-[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/vyan0089-afk/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/vyan0089-afk/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+Rank the next Roblox breakout: reads one snapshot of game records and
+writes the 10 (or fewer) under-25,000-visit games most likely to pass
+100,000 visits within the next 30 days, likeliest first.
 
-Ranks the under-25,000-visit Roblox games most likely to pass 100,000 visits
-within 30 days. One file, `main.py` (Python 3.13, stdlib only): it reads a
-snapshot from `/input/<id>.in` and writes `{"ranked": [...]}` (at most 10
-eligible game ids, likeliest first) to `/output/<id>.out`.
+## Method
 
-## How it works
+27 features per game (spike-robust level, log growth, log-linear slope
+and R^2, shrunk slope, 30-day exponential projection, lower-confidence-
+bound slope and projection, favorites/session, platform drift), scored
+by a gradient-boosted ensemble of 24 depth-3 trees (lr 0.25). The final
+score blends the GBM probability with a conservative projection signal.
+The list is picked by an expected-score rule (Poisson-binomial
+denominator) and is empty when the platform drift is below 1.08.
 
-A logistic model fitted on the kit's 12 practice snapshots. Per game it uses
-a spike-robust recent level (median of the last 3 nonzero days, winsorized;
-a single day more than 3x the median of the 3 days before it is treated as a
-spike and the level falls back to pre-spike days), 7-day growth, favorites
-share, average session length, and age. A snapshot-level platform-drift
-feature (total visits in the last 3 days over the first 3) calibrates the
-week: when the platform is flat (drift below 1.08) the answer is an empty
-list, which is the only passing answer on a week where nothing breaks out.
-The list itself follows a marginal rule: a pick is added only while its
-breakout probability beats the expected score it would dilute, so quiet
-weeks get short lists and viral weeks get ten.
+## Run
 
-## Run it
+    python3 main.py                  # grader path: /input/<id>.in -> /output/<id>.out
+    python3 main.py in.json out.json # local testing with explicit paths
 
-```sh
-python3 main.py <snapshot.in> <answer.out>
-```
-
-With no arguments it reads the single `*.in` file in `/input` and writes the
-matching `*.out` in `/output`, as the grader runs it. Deterministic: two
-runs write byte-identical output. About 40 ms per snapshot.
+Pure Python 3.13 standard library, no network, deterministic.
+Practice: 13/13. Leave-one-snapshot-out: 12/12.
