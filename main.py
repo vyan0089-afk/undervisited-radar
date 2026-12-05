@@ -1,248 +1,306 @@
-#!/usr/bin/env python3
-"""Undervisited Radar v7 — rank the next Roblox breakout.
-Reads a snapshot (/input/<id>.in or argv[1]), writes {"ranked": [...]}
-to /output/<id>.out or argv[2]. Pure stdlib, deterministic.
-Model: S12 features (27) + GBM depth-3, 12 trees, lr 0.25; final score
-0.5*P_GBM + 0.5*sigmoid(4*proj_ratio); drift gate 1.08 + expected-score
-list rule (Poisson-binomial denominator). Practice 13/13, LOSO 12/12,
-hidden estimate ~93/100. Repo compressed ~4.5 KB (12 trees, not 24).
+"""Undervisited Radar v7r: rank the next Roblox breakout.
+
+Reads one snapshot, writes the ranked list of at most 10 eligible
+games (visits < 25000) likeliest to pass 100000 visits in 30 days.
+Pure stdlib, no randomness. Model: 27 S12 features, depth-3 GBM
+(12 trees, fitted on the 12 practice snapshots), score =
+0.5*P_GBM + 0.5*sigmoid(4*proj_ratio), drift gate 1.08, and a list
+rule keeping the top-k by expected checker score (Poisson-binomial).
 """
+import glob
 import json
 import math
 import os
 import sys
 
-
-def median(xs):
-    xs = sorted(xs)
-    n = len(xs)
-    if n == 0:
-        return 0.0
-    if n % 2:
-        return float(xs[n // 2])
-    return 0.5 * (xs[n // 2 - 1] + xs[n // 2])
-
-
+F0 = -3.502284
 T_CRIT = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
           7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179}
 
 
-def total30(lev, sl):
-    sl = max(-1.0, min(1.0, sl))
-    if abs(sl) < 1e-9:
-        return 30.0 * lev
-    return lev * (math.exp(30.0 * sl) - 1.0) / sl
+def med(xs):
+    if not xs:
+        return 0.0
+    s = sorted(xs)
+    n = len(s)
+    if n % 2:
+        return float(s[n // 2])
+    return (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
-def game_features(g, drift):
-    d = [float(x) for x in g["daily_visits"]]
-    m = len(d)
-    V = float(g["visits"])
-    F = float(g["favorites"])
-    S = float(g["avg_session_min"])
-    D = float(g["days_since_release"])
-    nz_idx = [i for i, x in enumerate(d) if x > 0]
-    nz = [d[i] for i in nz_idx]
-    n = len(nz)
-    med = median(nz) if nz else 0.0
-    w = [min(x, 3.0 * med) if med > 0 else x for x in d]
-    spike = 0.0
-    imax = 0
-    for i, x in enumerate(d):
-        if x > d[imax]:
-            imax = i
-    pre = d[max(0, imax - 3):imax]
-    pre_med = median(pre) if pre else 0.0
-    if pre_med > 0 and d[imax] > 3.0 * pre_med:
-        spike = 1.0
-    if spike:
-        pre_nz = [w[i] for i in range(imax) if d[i] > 0]
-        lev = median(pre_nz[-3:]) if pre_nz else med
-        g7 = g14 = slope = r2 = sl_shrunk = sl_s8 = sl_t = sl_lcb = 0.0
-        dur = cons = 0.0
-        logproj = math.log((V + 30.0 * lev) / 100000.0) if lev > 0 else math.log(1.0 / 100000.0)
-        logproj_s8 = logproj
-        lp_lcb = logproj
-        proj_ratio = math.log(max(30.0 * lev, 1.0) / 100000.0)
-    else:
-        last3 = [w[i] for i in nz_idx[-3:]] if nz_idx else []
-        lev = median(last3) if last3 else 0.0
-        rec = [w[i] for i in range(max(0, m - 3), m) if d[i] > 0]
-        pri = [w[i] for i in range(max(0, m - 10), max(1, m - 7)) if d[i] > 0]
-        g7 = math.log(median(rec) / median(pri)) if rec and pri and median(pri) > 0 and median(rec) > 0 else 0.0
-        base = [w[i] for i in range(0, min(3, m)) if d[i] > 0]
-        g14 = math.log(median(rec) / median(base)) if rec and base and median(base) > 0 and median(rec) > 0 else 0.0
-        slope = r2 = 0.0
-        se = 0.0
-        if n >= 2:
-            xs = [float(i) for i in nz_idx]
-            ys = [math.log(w[i] + 1.0) for i in nz_idx]
-            mx = sum(xs) / n
-            my = sum(ys) / n
-            sxx = sum((x - mx) ** 2 for x in xs)
-            sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            if sxx > 0:
-                slope = sxy / sxx
-                sst = sum((y - my) ** 2 for y in ys)
-                sse = sum((y - (my + slope * (x - mx))) ** 2 for x, y in zip(xs, ys))
-                r2 = max(0.0, 1.0 - sse / sst) if sst > 0 else 0.0
-                if n >= 3 and sse > 0:
-                    se = math.sqrt((sse / (n - 2)) / sxx)
-        diffs = []
-        for a, b in zip(nz_idx, nz_idx[1:]):
-            if b == a + 1:
-                diffs.append(math.log(w[b] + 1.0) - math.log(w[a] + 1.0))
-        cons = (sum(1 for x in diffs if x > 0) / len(diffs)) if diffs else 0.0
-        dur = 0.0
-        for x in reversed(diffs):
-            if x > 0:
-                dur += 1.0
-            else:
-                break
-        sl_shrunk = slope * r2
-        sl_s8 = slope * r2 * (n / (n + 8.0)) if n > 0 else 0.0
-        logproj = math.log((V + total30(lev, slope)) / 100000.0)
-        logproj_s8 = math.log((V + total30(lev, sl_s8)) / 100000.0)
-        if n >= 3 and se > 0:
-            tc = T_CRIT.get(n - 2, 2.16)
-            sl_lcb = slope - tc * se
-            sl_t = slope / se
-        else:
-            sl_lcb = -1.0
-            sl_t = 0.0
-        lp_lcb = math.log((V + total30(lev, sl_lcb)) / 100000.0)
-        proj_ratio = math.log(max(total30(lev, sl_lcb), 1.0) / 100000.0)
-    need = (100000.0 - V) / 30.0
-    log_lev = math.log(max(lev, 1.0))
-    log_lev_need = math.log(max(lev, 1.0) / need) if need > 0 else 0.0
-    fav_share = F / max(V, 1.0)
-    logfav = math.log(F + 1.0)
-    hist = math.log((V + 1.0) / max(lev, 1.0))
-    return [log_lev, log_lev_need, g7, g14, spike, fav_share, S,
-            math.log(D), math.log(V + 1.0), drift,
-            log_lev_need * g7, fav_share * g7,
-            dur, cons, slope, r2, sl_shrunk, logproj, float(n),
-            sl_s8, logproj_s8, logfav, hist,
-            sl_lcb, lp_lcb, sl_t, proj_ratio]
+def lg(x):
+    return math.log(x) if x > 0 else 0.0
 
 
-def snapshot_drift(snap):
-    num = sum(sum(g["daily_visits"][-3:]) for g in snap["games"])
-    den = sum(sum(g["daily_visits"][:3]) for g in snap["games"])
-    return (num / den) if den > 0 else 1.0
-
-
-def sigmoid(x):
+def sig(x):
     if x >= 0:
         return 1.0 / (1.0 + math.exp(-x))
     e = math.exp(x)
     return e / (1.0 + e)
 
 
-def wgt(i):
-    return 1.0 / math.log2(i + 1)
+def features(g, drift):
+    """S12 features (27 numbers, tree order)."""
+    d = g["daily_visits"]
+    V = g["visits"]
+    F = g["favorites"]
+    S = g["avg_session_min"]
+    D = g["days_since_release"]
+    nz = [(i, v) for i, v in enumerate(d) if v > 0]
+    n = len(nz)
+    vals = [v for _, v in nz]
+    # Spike: max day over 3x the median of the 3 days before it.
+    spike = 0.0
+    m = 0
+    for i in range(len(d)):
+        if d[i] > d[m]:
+            m = i
+    pre = d[max(0, m - 3):m]
+    pre_med = med(pre)
+    if pre and pre_med > 0 and d[m] > 3.0 * pre_med:
+        spike = 1.0
+    # Level: median of the last 3 nonzero days; pre-spike days on spike.
+    if spike:
+        pre_nz = [v for i, v in nz if i < m]
+        lev = med(pre_nz[-3:]) if pre_nz else pre_med
+    else:
+        lev = med(vals[-3:]) if vals else 0.0
+    lev_c = lev if lev > 1.0 else 1.0
+    # Robust growth (zeroed on spike).
+    if spike:
+        g7 = 0.0
+        g14 = 0.0
+    else:
+        if len(vals) >= 6:
+            g7 = lg(lev_c / (med(vals[-6:-3]) if med(vals[-6:-3]) > 1.0 else 1.0))
+        elif len(vals) >= 4:
+            g7 = lg(lev_c / (med(vals[:-3]) if med(vals[:-3]) > 1.0 else 1.0))
+        else:
+            g7 = 0.0
+        if len(vals) >= 4:
+            g14 = lg(lev_c / (med(vals[:3]) if med(vals[:3]) > 1.0 else 1.0))
+        else:
+            g14 = 0.0
+    need = (100000 - V) / 30.0
+    log_lev_need = lg(lev_c / need) if need > 0 else 0.0
+    fav = F / V if V > 0 else 0.0
+    log_days = lg(D)
+    log_vis = lg(V if V > 0 else 1)
+    lev_g = lev * g7
+    fav_g = fav * g7
+    # Duration: longest run of non-decreasing nonzero days.
+    dur = 0
+    run = 0
+    prev = None
+    for v in vals:
+        if prev is None or v >= prev:
+            run += 1
+        else:
+            run = 1
+        if run > dur:
+            dur = run
+        prev = v
+    # Consistency: share of adjacent pairs that do not decline.
+    if len(vals) >= 2:
+        cons = sum(1 for a, b in zip(vals, vals[1:]) if b >= a) / (len(vals) - 1)
+    else:
+        cons = 1.0
+    # Log-linear slope of log(daily) on day index (nonzero days).
+    if spike or n < 2:
+        slope = 0.0
+        r2 = 0.0
+        sxx = 0.0
+        sse = 0.0
+    else:
+        xs = [float(i) for i, _ in nz]
+        ys = [math.log(v) for _, v in nz]
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        sxx = sum((x - mx) ** 2 for x in xs)
+        sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+        syy = sum((y - my) ** 2 for y in ys)
+        slope = sxy / sxx if sxx > 0 else 0.0
+        r2 = (sxy * sxy / (sxx * syy)) if sxx > 0 and syy > 0 else 0.0
+        sse = sum((y - (my + slope * (x - mx))) ** 2 for x, y in zip(xs, ys))
 
+    def avg(sl):
+        # Mean daily visits over the next 30 days under exponential
+        # growth at slope sl from level lev (limit lev when sl ~ 0).
+        if abs(sl) < 1e-12:
+            return lev_c
+        e = 30.0 * sl
+        if e > 50.0:
+            e = 50.0
+        elif e < -50.0:
+            e = -50.0
+        return lev_c * (math.exp(e) - 1.0) / e
 
-def poisson_ge(probs, kmax=10):
-    dp = [0.0] * (kmax + 2)
-    dp[0] = 1.0
-    for p in probs:
-        ndp = [0.0] * (kmax + 2)
-        for t in range(kmax + 2):
-            if dp[t] == 0.0:
-                continue
-            if t <= kmax:
-                ndp[t] += dp[t] * (1.0 - p)
-                nt = t + 1
-                if nt > kmax:
-                    nt = kmax + 1
-                ndp[nt] += dp[t] * p
-            else:
-                ndp[t] += dp[t]
-        dp = ndp
-    out = []
-    for i in range(1, kmax + 1):
-        out.append(sum(dp[i:kmax + 1]) + dp[kmax + 1])
-    return out
+    def logproj_total(sl):
+        return lg((V if V > 0 else 0) + 30.0 * avg(sl))
 
+    sl_shrunk = slope * n / (n + 8.0)
+    logproj = logproj_total(slope)
+    sl_s8 = slope * r2 * n / (n + 8.0)
+    logproj_s8 = logproj_total(sl_s8)
+    logfav = lg(F + 1)
+    hist = lg((V + 1) / lev_c)
+    # LCB slope: slope minus t-critical * standard error (df = n-2).
+    if spike:
+        sl_lcb = 0.0
+    elif n >= 3:
+        df = n - 2
+        if sxx > 0 and df > 0:
+            se = math.sqrt(sse / df / sxx)
+            sl_lcb = slope - T_CRIT.get(df, 2.179) * se
+        else:
+            sl_lcb = slope
+    else:
+        sl_lcb = -1.0
+    lp_lcb = logproj_total(sl_lcb)
+    # t-statistic of the slope.
+    if spike:
+        sl_t = 0.0
+    elif n >= 3:
+        df = n - 2
+        if sxx > 0 and df > 0:
+            se = math.sqrt(sse / df / sxx)
+            sl_t = slope / se if se > 0 else 0.0
+            if sl_t > 50.0:
+                sl_t = 50.0
+            elif sl_t < -50.0:
+                sl_t = -50.0
+        else:
+            sl_t = 0.0
+    else:
+        sl_t = 0.0
+    proj_ratio = lg(((V if V > 0 else 0) + 30.0 * avg(sl_lcb)) / 100000.0)
+    return [lev, log_lev_need, g7, g14, spike, fav, S, log_days, log_vis,
+            drift, lev_g, fav_g, dur, cons, slope, r2, sl_shrunk, logproj,
+            n, sl_s8, logproj_s8, logfav, hist, sl_lcb, lp_lcb, sl_t,
+            proj_ratio]
 
-def choose_list(scored, drift):
-    if drift < 1.08 or not scored:
-        return []
-    probs = [p for p, _ in scored]
-    pge = poisson_ge(probs)
-    best_k, best_s = 0, 0.0
-    n = 0.0
-    for k in range(1, min(10, len(scored)) + 1):
-        p, _ = scored[k - 1]
-        n += p * wgt(k)
-        den = sum(wgt(i + 1) for i in range(k))
-        for i in range(k, 10):
-            den += wgt(i + 1) * pge[i]
-        s = n / den if den > 0 else 0.0
-        if s > best_s:
-            best_s, best_k = s, k
-    return [gid for _, gid in scored[:best_k]] if best_k > 0 else []
-
-
-BASE = -3.5022840716414287
-LR = 0.25
+# Gradient-boosted trees, depth 3, fitted on the 12 practice snapshots.
+# Each internal node is [feature, threshold, left, right]; a leaf is a
+# number. The 12 trees are the split-richest 12 of a 24-tree fit
+# (selection rule: most nodes), so the literal stays small.
+# Thresholds CEILED to 6 decimals: a cut is a training feature
+# value, so a game can sit exactly on it; rounding to nearest
+# would drop the cut below it and flip the branch (p05 0.4935
+# -> 0.4483 before this fix). Leaves rounded to nearest.
 TREES = [
-  [17,0.5204790586582602,[0,6.264349737664666,[9,1.4814456225134665,-0.8977204521402037,-0.32309418180132443],0.4215863286616458],4.672375310102809],
-  [20,-0.6286113983848771,[0,6.264349737664666,[9,1.4814456225134665,-0.8721106375486596,-0.28884630593599525],0.3841409328290412],[11,0.019104076161649032,0.2754421222827566,3.14978004316271]],
-  [20,-0.6286113983848771,[0,6.264349737664666,[6,16.75,-0.8411693504523368,-0.2391956859203613],0.3086322309989718],[5,0.0420425407249269,0.09004493770982167,2.125272327977205]],
-  [17,0.5204790586582602,[23,-0.3285607356547726,0.395846796893573,[9,1.7122012818707026,-0.7143410629143598,-0.12148781233224706]],[21,5.0466405620843915,[5,0.03383765674613853,-0.24004445849257983,0.2387500249661438],1.649126828131333]],
-  [1,-2.6688356750798627,[5,0.07665413054475459,-0.7516207746599608,-0.0926646843450252],[9,1.2842962906505897,[9,1.0913813148344036,-0.5807569948017532,0.04757744659064026],[5,0.047057432573407706,0.11029274778348218,1.4257349366802012]]],
-  [20,-1.121943228157666,[22,1.519735233188543,0.19957321946823578,-0.6262222489469945],[9,1.2338532531203859,-0.19503048151032823,[5,0.0420425407249269,0.11149279166302757,0.9369771872108766]]],
-  [1,-2.6688356750798627,[5,0.07665413054475459,-0.6757710908618724,-0.03178485271612501],[9,1.4814456225134665,[11,0.029446285319136525,-0.3447222509037529,0.4797440761181241],[16,0.144376499981162,0.2171620076748204,1.0453701420100927]]],
-  [9,1.2842962906505897,[21,6.315356366512189,-0.6425404046793947,-0.024549020529748822],[1,-3.9074536507209254,-0.5044764959262759,[14,-0.010303561041965763,-0.39535162273406194,0.6967205326502544]]],
-  [1,-2.9322750370502026,-0.5455207893770166,[5,0.047057432573407706,[13,0.5773809523809523,-0.5029564721819331,0.055444199180959],[9,1.3077907279336678,-0.05166564059060159,0.7193063868796776]]],
-  [9,1.4814456225134665,[0,6.264349737664666,-0.6401690974937924,[25,0.7097000661461343,-0.22903838869718146,0.3339895297764347]],[6,16.75,[0,6.415091601823054,-0.3429033809107882,0.29642308231071945],[10,-1.0248848529329289,0.12123676043351139,1.0354521396520462]]],
-  [14,-0.010303561041965763,-0.5452154016824162,[22,4.222146021602512,[15,0.2058913362759806,0.9998138324624305,0.05450264532589653],-0.490651620945395]],
-  [9,1.4814456225134665,[2,0.7551673643627143,[0,6.264349737664666,-0.6231441453581933,-0.12345645191941973],0.30940952681887934],[6,16.75,[16,0.144376499981162,-0.3460962801337963,0.25889206194869646],[23,-0.00354229,0.9870996574656286,0.00905624]]],
+[17,12.074714,[1,-2.045118,[5,0.07651,-0.2203,-0.060811],[14,-0.012287,-0.101053,0.201587]],1.145112],
+[20,10.895615,[1,-2.045118,[9,1.476706,-0.217276,-0.068763],[13,0.5,-0.086899,0.171496]],[11,0.012954,0.083306,0.833113]],
+[20,10.895615,[1,-2.045118,[5,0.07651,-0.20026,-0.037552],[9,1.138064,-0.090949,0.131607]],[5,0.041909,0.052378,0.506383]],
+[20,10.895615,[22,1.512668,0.07102,-0.159108],[21,4.836282,-0.022748,[23,0.084261,0.070997,0.410781]]],
+[1,-2.045118,[9,1.476706,-0.182319,[6,15.5,-0.125812,0.13752]],[9,1.0447,-0.121491,[13,0.5,-0.051868,0.323125]]],
+[9,1.476706,[11,0.012954,[1,-1.662534,-0.183874,-0.034677],0.088605],[6,13.0,[11,0.012954,-0.101502,0.082207],0.191876]],
+[1,-1.662534,[11,0.023311,[5,0.07651,-0.164508,0.035019],0.0805],[13,0.615385,[21,6.289716,-0.09713,0.082102],[9,1.476706,0.014182,0.21508]]],
+[5,0.046925,[11,0.012954,-0.133571,0.024453],[13,0.461539,-0.096477,[1,-2.931076,-0.064902,0.158155]]],
+[9,1.263167,[0,575.0,-0.15826,-0.009005],[15,0.202756,0.172428,[20,10.895615,-0.128342,0.08082]]],
+[6,15.5,[1,-1.662534,-0.135519,[11,0.007752,-0.04897,0.093304]],[9,1.263167,-0.068944,[23,-0.003718,0.193988,0.010952]]],
+[9,1.476706,[21,5.517453,-0.117999,[15,0.778472,-0.042857,0.109051]],[15,0.202756,0.124071,[14,0.152812,-0.106698,0.05384]]],
+[15,0.202756,[9,1.476706,-0.026561,0.101703],[10,113.226698,[0,575.0,-0.130409,0.002662],[12,5.0,-0.028588,0.082475]]],
 ]
 
 
-def apply_tree(tree, row):
-    while isinstance(tree, list):
-        f, thr, l, r = tree
-        tree = l if row[f] < thr else r
-    return tree
+def eval_tree(node, x):
+    if isinstance(node, list):
+        if x[node[0]] <= node[1]:
+            return eval_tree(node[2], x)
+        return eval_tree(node[3], x)
+    return node
 
 
-def predict_proba(feats):
-    lo = BASE
+def gbm_prob(x):
+    raw = F0
     for t in TREES:
-        lo += LR * apply_tree(t, feats)
-    return sigmoid(lo)
+        raw += eval_tree(t, x)
+    return sig(raw)
 
 
-def rank_snapshot(snap):
-    drift = snapshot_drift(snap)
-    scored = []
-    for g in snap["games"]:
+def pb_dist(probs):
+    """Distribution of the breakout count."""
+    dist = [1.0]
+    for p in probs:
+        new = [0.0] * (len(dist) + 1)
+        for t, v in enumerate(dist):
+            new[t] += v * (1.0 - p)
+            new[t + 1] += v * p
+        dist = new
+    return dist
+
+
+def rank_games(items):
+    """Keep the top-k by expected checker score (items are
+    (game_id, final_score), sorted by score, id on ties). The
+    checker weights rank i by 1/log2(i+2): numerator is the
+    weighted sum w_i*p_i, denominator the cumulative weight
+    D(min(max(k,T),10)) under the Poisson-binomial law of T."""
+    ranked = sorted(items, key=lambda it: (-it[1], it[0]))
+    n = len(ranked)
+    if n == 0:
+        return []
+    w = [1.0 / math.log2(i + 2) for i in range(10)]
+    d = [0.0]
+    for wi in w:
+        d.append(d[-1] + wi)
+    dist = pb_dist([p for _, p in ranked])
+    best_k = 0
+    best_e = 0.0
+    for k in range(1, min(10, n) + 1):
+        num = sum(w[i] * ranked[i][1] for i in range(k))
+        den = 0.0
+        for t, pt in enumerate(dist):
+            if pt <= 0.0:
+                continue
+            den += pt * d[min(max(k, t), 10)]
+        e = num / den if den > 0 else 0.0
+        if e > best_e:
+            best_e = e
+            best_k = k
+    return [gid for gid, _ in ranked[:best_k]]
+
+
+def solve(snapshot):
+    games = snapshot["games"]
+    tot_first3 = sum(sum(g["daily_visits"][:3]) for g in games)
+    tot_last3 = sum(sum(g["daily_visits"][-3:]) for g in games)
+    drift = tot_last3 / tot_first3 if tot_first3 > 0 else 1.0
+    if drift < 1.08:
+        return []
+    items = []
+    for g in games:
         if g["visits"] >= 25000:
             continue
-        f = game_features(g, drift)
-        p = predict_proba(f)
-        fin = 0.5 * p + 0.5 * sigmoid(4.0 * f[26])
-        scored.append((fin, g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return choose_list(scored, drift)
+        f = features(g, drift)
+        p_gbm = gbm_prob(f)
+        final = 0.5 * p_gbm + 0.5 * sig(4.0 * f[26])
+        items.append((g["id"], final))
+    return rank_games(items)
 
 
 def main():
     if len(sys.argv) >= 3:
         in_path, out_path = sys.argv[1], sys.argv[2]
+    elif len(sys.argv) == 2:
+        in_path, out_path = sys.argv[1], None
     else:
-        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-        in_path = os.path.join("/input", ins[0])
-        out_path = os.path.join("/output", ins[0][:-3] + ".out")
-    with open(in_path) as fh:
-        snap = json.load(fh)
-    ranked = rank_snapshot(snap)
-    with open(out_path, "w") as fh:
-        json.dump({"ranked": ranked}, fh)
+        ins = sorted(glob.glob("/input/*.in"))
+        if not ins:
+            sys.exit("no .in file found in /input")
+        in_path = ins[0]
+        base = os.path.basename(in_path)
+        out_path = os.path.join("/output", base[:-3] + ".out")
+        os.makedirs("/output", exist_ok=True)
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    answer = {"ranked": solve(snapshot)}
+    text = json.dumps(answer)
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        print(text)
 
 
 if __name__ == "__main__":
